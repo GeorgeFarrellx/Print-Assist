@@ -2,8 +2,40 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+# Explorer, Adobe Reader and most other Windows apps cannot open a file whose full
+# path is longer than MAX_PATH (260 characters including the terminating null), even
+# when long paths are enabled for the system, so extracted files must stay within it.
+MAX_WINDOWS_PATH_LENGTH = 259
+RENAMED_FOLDER_SUFFIX = " - renamed"
+MAPPING_FILE_NAME = "Name_Mapping.csv"
+
+
+class ExtractionPathTooLongError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _PlannedEntry:
+    info: zipfile.ZipInfo
+    original_path: PurePosixPath
+    target_path: PurePosixPath
+    sequence: int | None
+
+
+@dataclass(frozen=True)
+class _ExtractionPlan:
+    entries: list[_PlannedEntry]
+    unsafe_paths: list[str]
+
+    def longest_relative_path_length(self) -> int:
+        lengths = [len(MAPPING_FILE_NAME)]
+        lengths.extend(len("\\".join(entry.target_path.parts)) for entry in self.entries)
+        return max(lengths)
 
 
 class ZipExtractionWarning(Exception):
@@ -36,9 +68,33 @@ def default_renamed_zip_path(source_zip: Path) -> Path:
     return source_zip.with_name(f"{source_zip.stem} - renamed.zip")
 
 
-def default_extracted_folder_path(source_zip: Path, parent_folder: Path | None = None) -> Path:
-    parent = Path(parent_folder) if parent_folder is not None else Path(source_zip).parent
-    return parent / f"{Path(source_zip).stem} - renamed"
+def choose_extracted_folder_path(
+    source_zip: Path,
+    parent_folder: Path | None = None,
+    max_path_length: int = MAX_WINDOWS_PATH_LENGTH,
+) -> Path:
+    """Pick a new "<zip name> - renamed" folder, shortening the ZIP name if needed so
+    that every extracted file can still be opened by Windows apps."""
+    source_zip = Path(source_zip)
+    parent = _absolute_path(parent_folder if parent_folder is not None else source_zip.parent)
+
+    with zipfile.ZipFile(source_zip, "r") as source:
+        longest_relative = _plan_extraction(source).longest_relative_path_length()
+
+    # Full path = parent + separator + folder name + separator + longest relative path.
+    name_budget = max_path_length - len(str(parent)) - 2 - longest_relative
+    stem = source_zip.stem
+    counter = 1
+    while True:
+        suffix = RENAMED_FOLDER_SUFFIX if counter == 1 else f"{RENAMED_FOLDER_SUFFIX} ({counter})"
+        stem_budget = name_budget - len(suffix)
+        if stem_budget < 1:
+            raise ExtractionPathTooLongError(_path_too_long_message(source_zip))
+        short_stem = stem[:stem_budget].rstrip(" ._-") or stem[:stem_budget]
+        candidate = parent / f"{short_stem}{suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 def unique_zip_path(path: Path) -> Path:
@@ -48,18 +104,6 @@ def unique_zip_path(path: Path) -> Path:
     counter = 2
     while True:
         candidate = path.with_name(f"{path.stem} ({counter}){path.suffix}")
-        if not candidate.exists():
-            return candidate
-        counter += 1
-
-
-def unique_folder_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-
-    counter = 2
-    while True:
-        candidate = path.with_name(f"{path.name} ({counter})")
         if not candidate.exists():
             return candidate
         counter += 1
@@ -116,57 +160,90 @@ def rename_zip_contents(source_zip: Path, output_zip: Path) -> Path:
     return output_zip
 
 
-def rename_and_extract_zip_contents(source_zip: Path, output_folder: Path) -> Path:
+def rename_and_extract_zip_contents(
+    source_zip: Path,
+    output_folder: Path,
+    max_path_length: int = MAX_WINDOWS_PATH_LENGTH,
+) -> Path:
     source_zip = Path(source_zip)
     output_folder = Path(output_folder)
-    output_folder.mkdir(parents=True, exist_ok=False)
-    output_root = output_folder.resolve()
 
     mapping_rows: list[dict[str, str]] = []
-    warnings: list[str] = []
-    sequence = 0
 
     with zipfile.ZipFile(source_zip, "r") as source:
-        for info in source.infolist():
-            original_path = _safe_zip_path(info.filename)
-            if original_path is None:
-                warnings.append(info.filename)
+        plan = _plan_extraction(source)
+        longest_path = len(str(_absolute_path(output_folder))) + 1 + plan.longest_relative_path_length()
+        if longest_path > max_path_length:
+            raise ExtractionPathTooLongError(_path_too_long_message(source_zip))
+
+        output_folder.mkdir(parents=True, exist_ok=False)
+        output_root = output_folder.resolve()
+
+        for entry in plan.entries:
+            if entry.sequence is None:
+                _safe_output_path(output_root, entry.target_path).mkdir(parents=True, exist_ok=True)
                 continue
 
-            if info.is_dir():
-                directory_path = _safe_output_path(output_root, original_path)
-                directory_path.mkdir(parents=True, exist_ok=True)
-                continue
-
-            sequence += 1
-            folder_path = original_path.parent.as_posix()
-            if folder_path == ".":
-                folder_path = ""
-            new_name = f"{short_name_for_sequence(sequence)}{original_path.suffix}"
-            new_path = new_name if not folder_path else f"{folder_path}/{new_name}"
-            output_path = _unique_file_path(_safe_output_path(output_root, PurePosixPath(new_path)))
+            folder_path = entry.original_path.parent.as_posix()
+            output_path = _unique_file_path(_safe_output_path(output_root, entry.target_path))
             output_path.parent.mkdir(parents=True, exist_ok=True)
 
-            with source.open(info) as original_file, output_path.open("wb") as extracted_file:
+            with source.open(entry.info) as original_file, output_path.open("wb") as extracted_file:
                 extracted_file.write(original_file.read())
             mapping_rows.append(
                 {
-                    "FolderPath": folder_path or "[ZIP ROOT]",
-                    "GlobalSequence": str(sequence),
+                    "FolderPath": "[ZIP ROOT]" if folder_path == "." else folder_path,
+                    "GlobalSequence": str(entry.sequence),
                     "NewName": output_path.name,
                     "NewPath": output_path.relative_to(output_root).as_posix(),
-                    "OriginalName": original_path.name,
-                    "OriginalPath": info.filename,
+                    "OriginalName": entry.original_path.name,
+                    "OriginalPath": entry.info.filename,
                 }
             )
 
-    mapping_path = _unique_file_path(output_root / "Name_Mapping.csv")
+    mapping_path = _unique_file_path(output_root / MAPPING_FILE_NAME)
     mapping_path.write_text(_build_mapping_csv(mapping_rows), encoding="utf-8", newline="")
 
-    if warnings:
-        raise ZipExtractionWarning(output_folder, warnings)
+    if plan.unsafe_paths:
+        raise ZipExtractionWarning(output_folder, plan.unsafe_paths)
 
     return output_folder
+
+
+def _plan_extraction(source: zipfile.ZipFile) -> _ExtractionPlan:
+    entries: list[_PlannedEntry] = []
+    unsafe_paths: list[str] = []
+    sequence = 0
+
+    for info in source.infolist():
+        original_path = _safe_zip_path(info.filename)
+        if original_path is None:
+            unsafe_paths.append(info.filename)
+            continue
+
+        if info.is_dir():
+            entries.append(_PlannedEntry(info, original_path, original_path, None))
+            continue
+
+        sequence += 1
+        new_name = f"{short_name_for_sequence(sequence)}{original_path.suffix}"
+        entries.append(_PlannedEntry(info, original_path, original_path.parent / new_name, sequence))
+
+    return _ExtractionPlan(entries, unsafe_paths)
+
+
+def _absolute_path(path: Path) -> Path:
+    # Not resolve(): that would turn a mapped drive into its longer UNC path, but
+    # people open the files through the path they chose.
+    return Path(os.path.abspath(path))
+
+
+def _path_too_long_message(source_zip: Path) -> str:
+    return (
+        f"Extracting {source_zip.name} there would make file paths longer than the "
+        f"{MAX_WINDOWS_PATH_LENGTH + 1} characters Windows apps can open, so the files would not open. "
+        "Choose an extraction folder with a shorter path."
+    )
 
 
 def _safe_zip_path(filename: str) -> PurePosixPath | None:

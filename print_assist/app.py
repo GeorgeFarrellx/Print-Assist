@@ -37,7 +37,7 @@ from .windows_drop import (
     register_drop_target,
     revoke_drop_target,
 )
-from .zip_renamer import ZipExtractionWarning, default_extracted_folder_path, rename_and_extract_zip_contents, unique_folder_path
+from .zip_renamer import ZipExtractionWarning, choose_extracted_folder_path, rename_and_extract_zip_contents
 
 if TYPE_CHECKING:
     from .preview_window import PreviewWindow
@@ -1160,8 +1160,8 @@ class PrintAssistApp:
             if not selected_output:
                 self.status_var.set("ZIP rename and extract cancelled.")
                 return
-            output_folder = unique_folder_path(default_extracted_folder_path(source_zip, Path(selected_output)))
             try:
+                output_folder = choose_extracted_folder_path(source_zip, Path(selected_output))
                 outputs.append(rename_and_extract_zip_contents(source_zip, output_folder))
             except ZipExtractionWarning as exc:
                 outputs.append(exc.output_folder)
@@ -1178,8 +1178,8 @@ class PrintAssistApp:
                 return
             parent_output = Path(selected_output)
             for source_zip in zip_files:
-                output_folder = unique_folder_path(default_extracted_folder_path(source_zip, parent_output))
                 try:
+                    output_folder = choose_extracted_folder_path(source_zip, parent_output)
                     outputs.append(rename_and_extract_zip_contents(source_zip, output_folder))
                 except ZipExtractionWarning as exc:
                     outputs.append(exc.output_folder)
