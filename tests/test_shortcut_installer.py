@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -9,130 +7,99 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from build_support import app_source_hashes, finish_windows_build
+from print_assist import app_icon
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-INSTALLERS = ("Create Print Assist Shortcut.bat", "Create Print Assist Shortcut.ps1")
-
-
-def create_project(root: Path) -> None:
-    root.mkdir(parents=True)
-    (root / "main.py").write_text("print('current app')\n", encoding="utf-8")
-    (root / "requirements.txt").write_text("Pillow\n", encoding="utf-8")
-    package = root / "print_assist"
-    package.mkdir()
-    (package / "app.py").write_text("CURRENT = True\n", encoding="utf-8")
-    assets = package / "assets"
-    assets.mkdir()
-    (assets / "sample.png").write_bytes(b"binary fixture\r\n")
-    for name in INSTALLERS:
-        shutil.copy2(PROJECT_ROOT / name, root / name)
-
-
-def create_build(root: Path) -> Path:
-    output = root / "dist" / "PrintAssist"
-    output.mkdir(parents=True)
-    (output / "PrintAssist.exe").write_bytes(b"Current executable fixture")
-    finish_windows_build(root, output)
-    return output
-
-
-class BuildSupportTests(unittest.TestCase):
-    def test_build_record_binds_the_executable_to_sources_and_ships_installers(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "project"
-            create_project(root)
-            output = create_build(root)
-            metadata = json.loads((output / "print-assist-build.json").read_text(encoding="utf-8"))
-            self.assertEqual(metadata["source_hashes"], app_source_hashes(root))
-            self.assertEqual(metadata["executable_sha256"], hashlib.sha256((output / "PrintAssist.exe").read_bytes()).hexdigest())
-            self.assertEqual(metadata["schema_version"], 1)
-            for name in INSTALLERS:
-                self.assertEqual((output / name).read_bytes(), (root / name).read_bytes())
-
-    def test_text_line_endings_do_not_make_an_identical_app_look_stale(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "project"
-            create_project(root)
-            (root / "main.py").write_bytes(b"print('current app')\n")
-            hashes = app_source_hashes(root)
-            (root / "main.py").write_bytes(b"print('current app')\r\n")
-            self.assertEqual(app_source_hashes(root), hashes)
+INSTALLER = "Create Print Assist Shortcut.bat"
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows shortcut integration")
 class ShortcutInstallerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name) / "App & client's files"
-        create_project(self.root)
+        self.addCleanup(self.temporary.cleanup)
         self.desktop = Path(self.temporary.name) / "Desktop"
+        self.taskbar = Path(self.temporary.name) / "TaskBar"
+        self.desktop.mkdir()
+        self.taskbar.mkdir()
 
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
+    def _read(self, path: Path) -> dict[str, str]:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+        from win32com.shell import shell
 
-    def _install(self, root: Path | None = None) -> subprocess.CompletedProcess[str]:
-        directory = root or self.root
+        link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+        return {
+            "target": link.GetPath(0)[0],
+            "arguments": link.GetArguments(),
+            "folder": link.GetWorkingDirectory(),
+            "icon": link.GetIconLocation()[0],
+            "taskbar_id": link.QueryInterface(propsys.IID_IPropertyStore).GetValue(pscon.PKEY_AppUserModel_ID).GetValue(),
+        }
+
+    def _check(self, shortcut: dict[str, str], root: Path) -> None:
+        self.assertEqual(Path(shortcut["target"]).name.lower(), "pythonw.exe")
+        self.assertTrue(Path(shortcut["target"]).is_file())
+        self.assertTrue(os.path.samefile(shortcut["arguments"].strip('"'), root / "main.py"))
+        self.assertTrue(shortcut["arguments"].startswith('"') and shortcut["arguments"].endswith('"'))
+        self.assertTrue(os.path.samefile(shortcut["folder"], root))
+        self.assertTrue(os.path.samefile(shortcut["icon"], root / "print_assist" / "assets" / "print-assist.ico"))
+        self.assertEqual(shortcut["taskbar_id"], app_icon.TASKBAR_ID)
+
+    def test_desktop_shortcut_opens_the_program_in_this_folder(self) -> None:
+        from print_assist import make_shortcut
+
+        self.assertEqual(make_shortcut.make_shortcuts(self.desktop, self.taskbar), [self.desktop / "Print Assist.lnk"])
+        self._check(self._read(self.desktop / "Print Assist.lnk"), PROJECT_ROOT)
+        self.assertEqual(list(self.taskbar.iterdir()), [])  # nothing is pinned that wasn't already
+
+    def test_shortcuts_to_a_built_exe_are_replaced(self) -> None:
+        import pythoncom
+        from win32com.shell import shell
+
+        from print_assist import make_shortcut
+
+        for folder in (self.desktop, self.taskbar):
+            old = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+            old.SetPath(r"C:\Windows\notepad.exe")
+            old.SetArguments("old")
+            old.QueryInterface(pythoncom.IID_IPersistFile).Save(str(folder / "Print Assist.lnk"), True)
+        make_shortcut.make_shortcuts(self.desktop, self.taskbar)
+        for folder in (self.desktop, self.taskbar):
+            self._check(self._read(folder / "Print Assist.lnk"), PROJECT_ROOT)
+
+    def test_batch_file_works_from_a_folder_with_an_awkward_name(self) -> None:
+        root = Path(self.temporary.name) / "App & client's files (1)"
+        root.mkdir()
+        for name in (INSTALLER, "main.py"):
+            shutil.copy2(PROJECT_ROOT / name, root / name)
+        shutil.copytree(PROJECT_ROOT / "print_assist", root / "print_assist", ignore=shutil.ignore_patterns("__pycache__"))
         env = dict(os.environ, PRINT_ASSIST_NO_PAUSE="1", PRINT_ASSIST_SHORTCUT_DIR=str(self.desktop))
         # cmd /c needs its outer quotes when a batch filename contains spaces.
-        command = f'cmd.exe /d /s /c ""{directory / INSTALLERS[0]}""'
-        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
-
-    def _shortcut(self) -> dict[str, str]:
-        env = dict(os.environ, PRINT_ASSIST_SHORTCUT_DIR=str(self.desktop))
-        command = "$shell=New-Object -ComObject WScript.Shell; $link=$shell.CreateShortcut((Join-Path $env:PRINT_ASSIST_SHORTCUT_DIR 'Print Assist.lnk')); @{Target=$link.TargetPath; Directory=$link.WorkingDirectory; Icon=$link.IconLocation} | ConvertTo-Json -Compress"
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-Command", command], env=env, capture_output=True, text=True, check=True, timeout=20)
-        return json.loads(result.stdout)
-
-    def test_current_build_wins_over_legacy_copies_and_preserves_source_path_quoting(self) -> None:
-        output = create_build(self.root)
-        (self.root / "PrintAssist.exe").write_bytes(b"Old root copy")
-        (self.root / "dist" / "PrintAssist.exe").write_bytes(b"Old single-file copy")
-        (self.root / "main.py").write_bytes(b"print('current app')\r\n")
-        result = self._install()
+        command = f'cmd.exe /d /s /c ""{root / INSTALLER}""'
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        shortcut = self._shortcut()
-        self.assertTrue(os.path.samefile(shortcut["Target"], output / "PrintAssist.exe"))
-        self.assertTrue(os.path.samefile(shortcut["Directory"], output))
+        self._check(self._read(self.desktop / "Print Assist.lnk"), root)
 
-    def test_source_changes_do_not_replace_the_existing_shortcut(self) -> None:
-        create_build(self.root)
-        result = self._install()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        original = (self.desktop / "Print Assist.lnk").read_bytes()
-        (self.root / "print_assist" / "app.py").write_text("CURRENT = 'updated'\n", encoding="utf-8")
-        result = self._install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Rebuild first", result.stderr)
-        self.assertEqual((self.desktop / "Print Assist.lnk").read_bytes(), original)
 
-    def test_added_modules_and_replaced_executables_are_rejected(self) -> None:
-        output = create_build(self.root)
-        added = self.root / "print_assist" / "new_feature.py"
-        added.write_text("NEW = True\n", encoding="utf-8")
-        result = self._install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Rebuild first", result.stderr)
-        added.unlink()
-        (output / "PrintAssist.exe").write_bytes(b"Replaced with old executable")
-        result = self._install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Rebuild first", result.stderr)
-        self.assertFalse((self.desktop / "Print Assist.lnk").exists())
+class TaskbarIdTests(unittest.TestCase):
+    def test_does_nothing_away_from_windows(self) -> None:
+        with patch.object(app_icon.sys, "platform", "linux"):
+            app_icon.use_taskbar_id()
 
-    def test_distributed_app_folder_can_create_its_own_shortcut(self) -> None:
-        output = create_build(self.root)
-        result = self._install(output)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(os.path.samefile(self._shortcut()["Target"], output / "PrintAssist.exe"))
-
-    def test_missing_executable_leaves_no_shortcut(self) -> None:
-        result = self._install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("executable was not found", result.stderr)
-        self.assertFalse((self.desktop / "Print Assist.lnk").exists())
+    @unittest.skipUnless(sys.platform == "win32", "Windows taskbar")
+    def test_window_uses_the_shortcuts_id(self) -> None:
+        # In a process of its own, because the ID stays set for as long as the process runs.
+        code = (
+            "import ctypes; from print_assist.app_icon import use_taskbar_id; use_taskbar_id(); found = ctypes.c_wchar_p(); "
+            "ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(found)); print(found.value)"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.stdout.strip(), app_icon.TASKBAR_ID, result.stderr)
 
 
 if __name__ == "__main__":

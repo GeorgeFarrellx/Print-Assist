@@ -10,6 +10,8 @@ Current important repo files and raw GitHub links:
   https://raw.githubusercontent.com/GeorgeFarrellx/Print-Assist/main/print_assist/__init__.py
 - print_assist/app.py  
   https://raw.githubusercontent.com/GeorgeFarrellx/Print-Assist/main/print_assist/app.py
+- print_assist/make_shortcut.py (the desktop shortcut)  
+  https://raw.githubusercontent.com/GeorgeFarrellx/Print-Assist/main/print_assist/make_shortcut.py
 - print_assist/file_utils.py  
   https://raw.githubusercontent.com/GeorgeFarrellx/Print-Assist/main/print_assist/file_utils.py
 - print_assist/zip_renamer.py
