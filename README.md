@@ -34,41 +34,25 @@ Print Assist is a Windows-first Python desktop app that combines mixed printable
 
 ## Install
 
-1. Create/activate a virtual environment (recommended).
-2. Install dependencies:
+1. Install Python 3.12 for Windows from https://www.python.org/downloads/windows/ (the default per-user install is fine).
+2. Double-click **Install Print Assist Dependencies.bat**. It installs the packages in `requirements.txt` for your
+   Windows user. Packages you already have at a suitable version are left alone.
+3. Double-click **Create Print Assist Shortcut.bat**. It puts a **Print Assist** icon on your desktop. If Print Assist is
+   already pinned to the taskbar, that icon is updated too.
+
+The icon runs `main.py` in this folder, with no console window. So updating the folder from GitHub updates the program:
+close Print Assist and open it again. If you move the folder, run **Create Print Assist Shortcut.bat** again.
+
+Until December 2026 the icon opened a separately built `PrintAssist.exe`, which had to be rebuilt after every update.
+That build is no longer used. Any `build`, `dist` and `.venv` folders left in this folder by it can be deleted once the
+icon has been replaced.
+
+## Run from a command line
 
 ```bash
 pip install -r requirements.txt
-```
-
-## Run
-
-```bash
 python main.py
 ```
-
-## Build the Windows executable
-
-```bash
-python -m PyInstaller --noconfirm --clean PrintAssist.spec
-```
-
-The build specification creates a one-folder Windows app at
-`dist/PrintAssist/PrintAssist.exe`. This opens faster than the previous
-single-file bundle because Windows does not need to unpack the whole app on
-every launch. The complete Print Assist icon set is bundled and the multi-size
-Windows icon is embedded in the executable.
-
-Rebuild after updating the app's Python files; updating the repository does not
-update an existing executable. If using the project's virtual environment, run
-`.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean PrintAssist.spec`.
-
-Run **Create Print Assist Shortcut.bat** to create or update the desktop shortcut.
-In a source checkout, the installer prefers `dist/PrintAssist/PrintAssist.exe`
-and verifies that its build matches the current app files. It leaves an existing
-shortcut unchanged if a rebuild is needed. Each build includes the shortcut
-installer and a `print-assist-build.json` record in the app folder, so downloaded
-Windows bundles also support creating a shortcut. Keep the complete folder together.
 
 ## Preview and output behavior
 
