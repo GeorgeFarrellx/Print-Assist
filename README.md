@@ -31,6 +31,7 @@ Print Assist is a Windows-first Python desktop app that combines mixed printable
 - Open preview or saved PDF externally.
 - Open output folder.
 - Split a PDF into smaller files by marking breaks on a page preview or typing page ranges.
+- Rename and extract ZIP files, giving the files inside short names.
 
 ## Install
 
@@ -88,6 +89,20 @@ python main.py
 - Word/Excel/MSG conversion requires installed Microsoft Office/Outlook on Windows.
 - External PDF printing depends on Windows/default PDF print handling behavior.
 - Printer selection, duplex, tray selection, paper selection, and other advanced print options are not implemented yet.
+
+## Rename and extract ZIP files
+
+1. Select one or more ZIP files in the file list and click **Rename + Extract ZIP**. With nothing selected, it uses every
+   ZIP in the list, or asks you to choose if there are none.
+2. Choose where the extracted folder should go.
+
+Each ZIP gets its own new `ZIP name - renamed` folder. The files inside get short names such as `A1.docx` and `A2.pdf`,
+and stay in the same subfolders. `Name_Mapping.csv` lists each file's original name. The ZIP and the contents of the files
+are not changed.
+
+Windows Explorer and many other programs cannot open a file whose full path, including all its folders, is longer than
+259 characters. If a path would be too long, Print Assist shortens the ZIP name part of the new folder's name. If that is
+not enough, it extracts nothing from that ZIP and asks you to choose a folder with a shorter path.
 
 ## Split PDFs for a converter
 
