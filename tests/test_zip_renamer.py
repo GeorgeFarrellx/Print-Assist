@@ -26,8 +26,12 @@ def create_zip(path: Path) -> None:
         archive.writestr("Receipts 25-26/Bank Statements/Statement March 2026.pdf", b"%PDF-bank")
 
 
+def windows_length(path: Path | str) -> int:
+    return len(str(path).encode("utf-16-le")) // 2
+
+
 def longest_full_path(folder: Path) -> int:
-    return max(len(os.path.abspath(path)) for path in folder.rglob("*"))
+    return max(windows_length(os.path.abspath(path)) for path in folder.rglob("*"))
 
 
 class ZipRenamerTests(unittest.TestCase):
@@ -97,6 +101,59 @@ class ZipRenamerTests(unittest.TestCase):
         with self.assertRaises(ExtractionPathTooLongError):
             rename_and_extract_zip_contents(self.zip_path, output, max_path_length=limit)
         self.assertFalse(output.exists())
+
+    def extract_with_shortened_name(self, members: list[tuple[str, bytes]], longest_relative: str) -> Path:
+        """Extract with room for only a 20-character folder name, and check every path fits."""
+        with zipfile.ZipFile(self.zip_path, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        limit = windows_length(self.root) + 1 + 20 + 1 + windows_length(longest_relative)
+
+        output = choose_extracted_folder_path(self.zip_path, self.root, max_path_length=limit)
+        rename_and_extract_zip_contents(self.zip_path, output, max_path_length=limit)
+
+        self.assertEqual(output.name, "wetransfer - renamed")
+        self.assertEqual(longest_full_path(output), limit)
+        return output
+
+    def test_counts_emoji_in_folder_names_as_windows_does(self) -> None:
+        folder = "Receipts \U0001f4c1\U0001f4c1"
+
+        output = self.extract_with_shortened_name([(f"{folder}/March.pdf", b"march")], f"{folder}/A1.pdf")
+
+        self.assertEqual((output / folder / "A1.pdf").read_bytes(), b"march")
+
+    def test_counts_emoji_in_zip_name_when_shortening(self) -> None:
+        zip_path = self.zip_path.rename(self.root / ("\U0001f4c1" * 10 + ".zip"))
+        limit = self.limit_for_name_length(len(" - renamed") + 5)
+
+        output = choose_extracted_folder_path(zip_path, self.root, max_path_length=limit)
+        rename_and_extract_zip_contents(zip_path, output, max_path_length=limit)
+
+        self.assertEqual(output.name, "\U0001f4c1\U0001f4c1 - renamed")
+        self.assertLessEqual(longest_full_path(output), limit)
+
+    def test_length_check_includes_number_added_to_avoid_a_folder(self) -> None:
+        output = self.extract_with_shortened_name(
+            [("Bank Statements/A1.pdf/", b""), ("Bank Statements/March.pdf", b"march")],
+            "Bank Statements/A1 (2).pdf",
+        )
+
+        self.assertTrue((output / "Bank Statements" / "A1.pdf").is_dir())
+        self.assertEqual((output / "Bank Statements" / "A1 (2).pdf").read_bytes(), b"march")
+        with (output / "Name_Mapping.csv").open(newline="", encoding="utf-8") as mapping_file:
+            files = [row for row in csv.DictReader(mapping_file) if row["RowType"] == "File"]
+        self.assertEqual([row["NewPath"] for row in files], ["Bank Statements/A1 (2).pdf"])
+
+    def test_file_avoids_a_matching_folder_that_comes_later_in_the_zip(self) -> None:
+        # The folder has no entry of its own and differs in case, which Windows ignores.
+        output = self.extract_with_shortened_name(
+            [("Bank Statements/March.pdf", b"march"), ("Bank Statements/a1.pdf/April.pdf", b"april")],
+            "Bank Statements/a1.pdf/A2.pdf",
+        )
+
+        self.assertEqual((output / "Bank Statements" / "A1 (2).pdf").read_bytes(), b"march")
+        self.assertEqual((output / "Bank Statements" / "a1.pdf" / "A2.pdf").read_bytes(), b"april")
 
 
 if __name__ == "__main__":

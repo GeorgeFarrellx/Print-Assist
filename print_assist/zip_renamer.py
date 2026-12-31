@@ -33,8 +33,8 @@ class _ExtractionPlan:
     unsafe_paths: list[str]
 
     def longest_relative_path_length(self) -> int:
-        lengths = [len(MAPPING_FILE_NAME)]
-        lengths.extend(len("\\".join(entry.target_path.parts)) for entry in self.entries)
+        lengths = [_windows_length(MAPPING_FILE_NAME)]
+        lengths.extend(_windows_length("\\".join(entry.target_path.parts)) for entry in self.entries)
         return max(lengths)
 
 
@@ -82,7 +82,7 @@ def choose_extracted_folder_path(
         longest_relative = _plan_extraction(source).longest_relative_path_length()
 
     # Full path = parent + separator + folder name + separator + longest relative path.
-    name_budget = max_path_length - len(str(parent)) - 2 - longest_relative
+    name_budget = max_path_length - _windows_length(str(parent)) - 2 - longest_relative
     stem = source_zip.stem
     counter = 1
     while True:
@@ -90,7 +90,8 @@ def choose_extracted_folder_path(
         stem_budget = name_budget - len(suffix)
         if stem_budget < 1:
             raise ExtractionPathTooLongError(_path_too_long_message(source_zip))
-        short_stem = stem[:stem_budget].rstrip(" ._-") or stem[:stem_budget]
+        cut_stem = _cut_to_windows_length(stem, stem_budget)
+        short_stem = cut_stem.rstrip(" ._-") or cut_stem
         candidate = parent / f"{short_stem}{suffix}"
         if not candidate.exists():
             return candidate
@@ -172,7 +173,7 @@ def rename_and_extract_zip_contents(
 
     with zipfile.ZipFile(source_zip, "r") as source:
         plan = _plan_extraction(source)
-        longest_path = len(str(_absolute_path(output_folder))) + 1 + plan.longest_relative_path_length()
+        longest_path = _windows_length(str(_absolute_path(output_folder))) + 1 + plan.longest_relative_path_length()
         if longest_path > max_path_length:
             raise ExtractionPathTooLongError(_path_too_long_message(source_zip))
 
@@ -213,6 +214,7 @@ def rename_and_extract_zip_contents(
 def _plan_extraction(source: zipfile.ZipFile) -> _ExtractionPlan:
     entries: list[_PlannedEntry] = []
     unsafe_paths: list[str] = []
+    folder_keys = _folder_keys(source)
     sequence = 0
 
     for info in source.infolist():
@@ -227,9 +229,48 @@ def _plan_extraction(source: zipfile.ZipFile) -> _ExtractionPlan:
 
         sequence += 1
         new_name = f"{short_name_for_sequence(sequence)}{original_path.suffix}"
-        entries.append(_PlannedEntry(info, original_path, original_path.parent / new_name, sequence))
+        target_path = _path_clear_of_folders(original_path.parent / new_name, folder_keys)
+        entries.append(_PlannedEntry(info, original_path, target_path, sequence))
 
     return _ExtractionPlan(entries, unsafe_paths)
+
+
+def _folder_keys(source: zipfile.ZipFile) -> set[str]:
+    """Every folder the ZIP will create, including ones only implied by a file's path."""
+    keys: set[str] = set()
+    for info in source.infolist():
+        path = _safe_zip_path(info.filename)
+        if path is not None:
+            folders = [path, *path.parents] if info.is_dir() else path.parents
+            keys.update(_path_key(folder) for folder in folders)
+    return keys
+
+
+def _path_key(path: PurePosixPath) -> str:
+    # Windows treats "a1.pdf" and "A1.pdf" as the same name.
+    return path.as_posix().casefold()
+
+
+def _path_clear_of_folders(path: PurePosixPath, folder_keys: set[str]) -> PurePosixPath:
+    """A ZIP can contain a folder named like a new file, such as "A1.pdf". Number the file
+    here, not while extracting, so that the length check sees its final name."""
+    candidate = path
+    counter = 2
+    while _path_key(candidate) in folder_keys:
+        candidate = path.with_name(f"{path.stem} ({counter}){path.suffix}")
+        counter += 1
+    return candidate
+
+
+def _windows_length(text: str) -> int:
+    # Windows counts UTF-16 units, so an emoji is two characters rather than one.
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _cut_to_windows_length(text: str, max_length: int) -> str:
+    while _windows_length(text) > max_length:
+        text = text[:-1]
+    return text
 
 
 def _absolute_path(path: Path) -> Path:
